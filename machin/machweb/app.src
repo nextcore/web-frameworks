@@ -1,0 +1,16 @@
+func handle(req) (r) {
+    if req.method == "GET" && req.path == "/" {
+        return ok_text("")
+    }
+    if req.method == "POST" && req.path == "/user" {
+        return ok_text("")
+    }
+    if req.method == "GET" && len(req.path) > 6 && substr(req.path, 0, 6) == "/user/" {
+        return ok_text(substr(req.path, 6, len(req.path) - 6))
+    }
+    return not_found()
+}
+
+func main() () {
+    serve(3000, handle)
+}

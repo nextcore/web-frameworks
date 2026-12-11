@@ -1,0 +1,222 @@
+type Request struct{method     string path       string body       string body_bytes bytes headers    map[string]string remote     string}
+
+type Response struct{status  string ctype   string body    string bin     bytes is_bin  int cookies[]string location string extra[]string etag    string is_stream int is_hijack int stream  func refused string}
+
+func hijack(fn)(r){r=Response{status:"101 Switching Protocols",ctype:"",is_hijack:1,stream:fn}}
+
+func head_breaks(s)(bad){bad=0 if contains(s,"\r")||contains(s,"\n"){bad=1}}
+
+func cookie_name_bad(name)(bad){bad=head_breaks(name)if contains(name,";")||contains(name,"="){bad=1}}
+
+func response_refusal(res)(why){why=res.refused if why!=""{return}if head_breaks(res.status)==1{why="status"  return}if head_breaks(res.ctype)==1{why="content type"  return}if head_breaks(res.location)==1{why="location"  return}for _,c:=range res.cookies{if head_breaks(c)==1{why="cookie"  return}}for _,e:=range res.extra{if e==""||head_breaks(e)==1{why="header"  return}}}
+
+func refusal_response()(out){out="HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 21\r\nConnection: close\r\n\r\ninternal server error"}
+
+func log_refusal(why){w:=write(2,"machweb: response refused: "+why+"\n")}
+
+func with_header(res,name,value)(r){r=res if head_breaks(name)==1||contains(name,":"){r.refused="with_header name"  return}if head_breaks(value)==1{r.refused="with_header value"  return}r.extra=append(r.extra,name+": "+value)}
+
+func redirect(url)(r){r=Response{status:"302 Found",ctype:"text/html; charset=utf-8",body:"",is_bin:0,location:url}}
+
+func response(status,ctype,body)(r){r=Response{status:status,ctype:ctype,body:body,is_bin:0}}
+
+func ok_text(body)(r){r=response("200 OK","text/plain; charset=utf-8",body)}
+
+func ok_html(body)(r){r=response("200 OK","text/html; charset=utf-8",body)}
+
+func ok_json(body)(r){r=response("200 OK","application/json",body)}
+
+func created(body)(r){r=response("201 Created","application/json",body)}
+
+func bad_request(msg)(r){r=response("400 Bad Request","text/plain",msg)}
+
+func not_found()(r){r=response("404 Not Found","text/plain","not found")}
+
+func ok_bytes(ctype,b)(r){r=Response{status:"200 OK",ctype:ctype,body:"",bin:b,is_bin:1}}
+
+func ok_wasm(b)(r){r=ok_bytes("application/wasm",b)}
+
+func etag(content)(t){t=sha256(content)}
+
+func etag_bytes(b)(t){t=to_hex(sha256_bytes(b))}
+
+func etag_token_match(tok,tag)(hit){hit=0 tok=trim(tok)if tok=="*"{hit=1  return}if has_prefix(tok,"W/"){tok=substr(tok,2,len(tok))}n:=len(tok)if n>=2&&charat(tok,0)=="\""&&charat(tok,n-1)=="\""{tok=substr(tok,1,n-1)}if tok==tag{hit=1}}
+
+func if_none_match(req,tag)(hit){hit=0 for _,tok:=range split(header(req,"if-none-match"),","){if etag_token_match(tok,tag)==1{hit=1  return}}}
+
+func with_etag(res,tag)(r){r=res if head_breaks(tag)==1||contains(tag,"\""){r.refused="with_etag"  return}r.etag=tag r.extra=append(r.extra,"ETag: \""+tag+"\"")}
+
+func not_modified(tag)(r){r=Response{status:"304 Not Modified",ctype:"text/plain",body:""}r=with_etag(r,tag)}
+
+func etag_precondition(req,res)(head,status){head="" status="" if res.etag==""{return}if if_none_match(req,res.etag)==0{return}m:=to_lower(req.method)if m=="get"||m=="head"{status="304 Not Modified" head="HTTP/1.1 304 Not Modified\r\n"+cookie_lines(res)+"Connection: close\r\n\r\n"}else{status="412 Precondition Failed" head="HTTP/1.1 412 Precondition Failed\r\n"+cookie_lines(res)+"Content-Length: 0\r\nConnection: close\r\n\r\n"}}
+
+type CacheEntry struct{ce_status   string ce_ctype    string ce_body     string ce_bin      bytes ce_is_bin   int ce_etag     string ce_location string ce_cookies  string ce_extra    string}
+
+type CacheReply struct{found int entry CacheEntry}
+
+var machweb_cache_req=make(chan func)
+
+var machweb_cache_map=make(map[string]CacheEntry)
+
+var machweb_cache_cap=0
+
+func cache_actor(){for{arena_reset()op:=<-machweb_cache_req op()}}
+
+func cache_init(max){machweb_cache_cap=max go cache_actor()}
+
+func cache_key(req)(k){k=req.method+" "+req.path}
+
+func cache_lines(s)(out){out=[]string{}if s!=""{out=split(s,"\n")}}
+
+func cache_entry_of(res)(e){e=CacheEntry{ce_status:res.status,ce_ctype:res.ctype,ce_body:res.body,ce_bin:res.bin,ce_is_bin:res.is_bin,ce_etag:res.etag,ce_location:res.location,ce_cookies:join(res.cookies,"\n"),ce_extra:join(res.extra,"\n")}}
+
+func cache_response_of(e)(res){res=Response{status:e.ce_status,ctype:e.ce_ctype,body:e.ce_body,bin:e.ce_bin,is_bin:e.ce_is_bin,etag:e.ce_etag,location:e.ce_location,cookies:cache_lines(e.ce_cookies),extra:cache_lines(e.ce_extra)}}
+
+func cache_lookup(key)(res,ok){res=Response{}ok=0 rep:=make(chan CacheReply)machweb_cache_req<-func(){f:=0 e:=CacheEntry{}if has(machweb_cache_map,key){e=machweb_cache_map[key]f=1}rep<-CacheReply{found:f,entry:e}}ans:=<-rep chan_free(rep)if ans.found==1{res=cache_response_of(ans.entry)ok=1}}
+
+func cache_store(key,res)(stored){stored=0 if res.is_stream==1||res.is_hijack==1||response_refusal(res)!=""{return}rep:=make(chan CacheReply)e:=cache_entry_of(res)machweb_cache_req<-func(){f:=0 full:=0 if machweb_cache_cap>0&&len(machweb_cache_map)>=machweb_cache_cap{if has(machweb_cache_map,key)==false{full=1}}if full==0{machweb_cache_map[key]=e f=1}rep<-CacheReply{found:f}}ans:=<-rep chan_free(rep)stored=ans.found}
+
+func cache_invalidate(key)(gone){gone=0 rep:=make(chan CacheReply)machweb_cache_req<-func(){f:=0 if has(machweb_cache_map,key){delete(machweb_cache_map,key)f=1}rep<-CacheReply{found:f}}ans:=<-rep chan_free(rep)gone=ans.found}
+
+func cache_clear(){rep:=make(chan CacheReply)machweb_cache_req<-func(){ks:=keys(machweb_cache_map)for _,k:=range ks{delete(machweb_cache_map,k)}rep<-CacheReply{found:1}}ans:=<-rep chan_free(rep)}
+
+func cache_len()(n){n=0 rep:=make(chan CacheReply)machweb_cache_req<-func(){rep<-CacheReply{found:len(machweb_cache_map)}}ans:=<-rep chan_free(rep)n=ans.found}
+
+func stream_response(status,ctype,fn)(r){r=Response{status:status,ctype:ctype,body:"",is_bin:0,is_stream:1,stream:fn}}
+
+func sse(fn)(r){r=stream_response("200 OK","text/event-stream; charset=utf-8",fn)}
+
+func sse_lines(s)(lines){lines=split(replace(replace(s,"\r\n","\n"),"\r","\n"),"\n")}
+
+func sse_data(conn,data)(n){msg:="" for _,line:=range sse_lines(data){msg=msg+"data: "+line+"\n"}n=write(conn,msg+"\n")}
+
+func sse_event(conn,event,data)(n){if head_breaks(event)==1{log_refusal("sse_event name")n=-1  return}msg:="event: "+event+"\n" for _,line:=range sse_lines(data){msg=msg+"data: "+line+"\n"}n=write(conn,msg+"\n")}
+
+func sse_comment(conn,c)(n){n=write(conn,": "+join(sse_lines(c),"\n: ")+"\n\n")}
+
+func parse_headers(raw)(h){h=make(map[string]string)start:=index(raw,"\r\n")if start<0{return}sep:=index(raw,"\r\n\r\n")if sep<0{sep=len(raw)}block:=substr(raw,start+2,sep)for _,line:=range split(block,"\r\n"){ci:=index(line,":")if ci>0{h[to_lower(trim(substr(line,0,ci)))]=trim(substr(line,ci+1,len(line)))}}}
+
+func parse_request(raw)(req){nl:=index(raw,"\r\n")line:=substr(raw,0,nl)parts:=split(line," ")m:="" p:="/" if len(parts)>=2{m=parts[0]p=parts[1]}b:=http_body(raw)req=Request{method:m,path:p,body:b,body_bytes:bytes(b),headers:parse_headers(raw)}}
+
+func header(req,name)(v){v="" k:=to_lower(name)if has(req.headers,k){v=req.headers[k]}}
+
+func param(path,prefix)(v){if has_prefix(path,prefix){v=substr(path,len(prefix),len(path))}}
+
+func query(req,name)(v){v="" qi:=index(req.path,"?")if qi<0{return}for _,part:=range split(substr(req.path,qi+1,len(req.path)),"&"){eq:=index(part,"=")if eq>0{if substr(part,0,eq)==name{v=url_decode(substr(part,eq+1,len(part)))}}}}
+
+type MultipartPart struct{name     string filename string ctype    string data     bytes}
+
+func multipart_boundary(ctype)(b){b="" i:=index(to_lower(ctype),"boundary=")if i<0{return}b=substr(ctype,i+9,len(ctype))if charat(b,0)=="\""{e:=index(substr(b,1,len(b)),"\"")if e>=0{b=substr(b,1,1+e)}}else{sc:=index(b,";")if sc>=0{b=substr(b,0,sc)}}b=trim(b)}
+
+func mp_attr(head,key)(v){v="" needle:=key+"=\"" i:=index(head,needle)if i<0{return}rest:=substr(head,i+len(needle),len(head))e:=index(rest,"\"")if e>=0{v=substr(rest,0,e)}}
+
+func mp_ctype(head)(v){v="" i:=index(to_lower(head),"content-type:")if i<0{return}rest:=substr(head,i+13,len(head))nl:=index(rest,"\r\n")if nl>=0{rest=substr(rest,0,nl)}v=trim(rest)}
+
+func parse_multipart(req)(parts){parts=[]MultipartPart{}bnd:=multipart_boundary(header(req,"content-type"))if bnd==""{return}body:=req.body_bytes delim:=bytes("--"+bnd)pos:=bytes_index(body,delim,0)if pos<0{return}pos=pos+len(delim)for{if pos+2>len(body){return}if byte_at(body,pos)==45{return}hstart:=pos+2 hsep:=bytes_index(body,bytes("\r\n\r\n"),hstart)if hsep<0{return}headstr:=bytes_str(bytes_sub(body,hstart,hsep))dstart:=hsep+4 next:=bytes_index(body,delim,dstart)if next<0{return}dend:=next if dend-2>=dstart{if byte_at(body,dend-2)==13{dend=dend-2}}p:=MultipartPart{name:mp_attr(headstr,"name"),filename:mp_attr(headstr,"filename"),ctype:mp_ctype(headstr),data:bytes_sub(body,dstart,dend)}parts=append(parts,p)pos=next+len(delim)}}
+
+func multipart_file(req,name)(part,ok){ok=0 for _,p:=range parse_multipart(req){if p.filename!=""{if name==""||p.name==name{part=p  ok=1  return}}}}
+
+func multipart_field(req,name)(v){v="" for _,p:=range parse_multipart(req){if p.filename==""{if p.name==name{v=bytes_str(p.data)return}}}}
+
+func cookie(req,name)(v){v="" for _,part:=range split(header(req,"cookie"),";"){kv:=trim(part)eq:=index(kv,"=")if eq>0{if substr(kv,0,eq)==name{v=substr(kv,eq+1,len(kv))}}}}
+
+func set_cookie(res,name,value)(r){r=res if cookie_name_bad(name)==1{r.refused="set_cookie name"  return}if head_breaks(value)==1||contains(value,";"){r.refused="set_cookie value"  return}sec:="" if machweb_secure_cookies==1{sec="; Secure"}r.cookies=append(r.cookies,name+"="+value+"; Path=/; HttpOnly; SameSite=Lax"+sec)}
+
+func clear_cookie(res,name)(r){r=res if cookie_name_bad(name)==1{r.refused="clear_cookie name"  return}r.cookies=append(r.cookies,name+"=; Path=/; Max-Age=0")}
+
+func cookie_lines(res)(h){h="" if response_refusal(res)!=""{return}for _,c:=range res.cookies{h=h+"Set-Cookie: "+c+"\r\n"}if res.location!=""{h=h+"Location: "+res.location+"\r\n"}for _,e:=range res.extra{h=h+e+"\r\n"}}
+
+func session_sign(secret,value)(s){s=value+"."+hmac_sha256(secret,value)}
+
+func session_verify(secret,signed)(value,ok){value="" ok=0 n:=len(signed)if n<65{return}if charat(signed,n-65)!="."{return}v:=substr(signed,0,n-65)if hmac_sha256(secret,v)==substr(signed,n-64,n){value=v ok=1}}
+
+func set_session(res,secret,name,value)(r){r=set_cookie(res,name,session_sign(secret,value))}
+
+func get_session(req,secret,name)(value,ok){value,ok=session_verify(secret,cookie(req,name))}
+
+var machweb_trust_proxy=0
+
+var machweb_secure_cookies=0
+
+var machweb_access_log=0
+
+var machweb_max_body=0
+
+var machweb_read_timeout=0
+
+var machweb_keep_alive_ms=5000
+
+var machweb_keep_alive_max=1000
+
+func set_keep_alive(ms){machweb_keep_alive_ms=ms}
+
+func set_keep_alive_max(n){machweb_keep_alive_max=n}
+
+func set_trust_proxy(n){machweb_trust_proxy=n}
+
+func set_secure_cookies(n){machweb_secure_cookies=n}
+
+func set_access_log(n){machweb_access_log=n}
+
+func set_max_body(n){machweb_max_body=n}
+
+func set_read_timeout(n){machweb_read_timeout=n}
+
+func harden(max_body_bytes,read_timeout_ms){machweb_trust_proxy=1 machweb_secure_cookies=1 machweb_access_log=1 machweb_max_body=max_body_bytes machweb_read_timeout=read_timeout_ms}
+
+func scheme(req)(s){s="http" if machweb_trust_proxy==1{xf:=header(req,"x-forwarded-proto")if xf!=""{ci:=index(xf,",")if ci>=0{xf=substr(xf,0,ci)}s=trim(xf)}}}
+
+func client_ip(req)(ip){ip=req.remote if machweb_trust_proxy==1{if ip=="127.0.0.1"||ip=="::1"||ip=="localhost"{xf:=header(req,"x-forwarded-for")if xf!=""{ci:=index(xf,",")if ci>=0{xf=substr(xf,0,ci)}ip=trim(xf)}}}}
+
+func base_url(req)(u){u=scheme(req)+"://"+header(req,"host")}
+
+func content_length(head)(n){n=0 i:=index(to_lower(head),"content-length:")if i>=0{rest:=substr(head,i+15,len(head))nl:=index(rest,"\r\n")if nl>=0{rest=substr(rest,0,nl)}n=parse_int(trim(rest))}}
+
+func read_request(conn)(raw){raw=read(conn)sep:=index(raw,"\r\n\r\n")if sep>=0{clen:=content_length(substr(raw,0,sep))body_start:=sep+4 have:=len(raw)-body_start if have<clen{parts:=[]string{raw}while have<clen{chunk:=read(conn)if chunk==""{break}parts=append(parts,chunk)have=have+len(chunk)}raw=join(parts,"")}}}
+
+func read_request_bytes(conn)(raw){raw=read_bytes(conn)sep:=bytes_index(raw,bytes("\r\n\r\n"),0)if sep>=0{clen:=content_length(bytes_str(bytes_sub(raw,0,sep)))if machweb_max_body==0||clen<=machweb_max_body{body_start:=sep+4 raw=machweb_read_until(conn,raw,body_start+clen)}}}
+
+func machweb_read_until(conn,start,n)(raw){raw=start have:=len(raw)if have>=n{return}parts:=[]bytes{}parts=append(parts,raw)while have<n{chunk:=read_bytes(conn)if len(chunk)==0{break}parts=append(parts,chunk)have=have+len(chunk)}while len(parts)>1{merged:=[]bytes{}i:=0 while i<len(parts){if i+1<len(parts){merged=append(merged,bytes_concat(parts[i],parts[i+1]))}else{merged=append(merged,parts[i])}i=i+2}parts=merged}raw=parts[0]}
+
+func parse_request_bytes(raw)(req){sep:=bytes_index(raw,bytes("\r\n\r\n"),0)head:=raw bodyb:=bytes("")if sep>=0{head=bytes_sub(raw,0,sep)bodyb=bytes_sub(raw,sep+4,len(raw))}hs:=bytes_str(head)nl:=index(hs,"\r\n")if nl<0{nl=len(hs)}line:=substr(hs,0,nl)parts:=split(line," ")m:="" p:="/" if len(parts)>=2{m=parts[0]p=parts[1]}req=Request{method:m,path:p,body:bytes_str(bodyb),body_bytes:bodyb,headers:parse_headers(hs)}}
+
+func access_log(req,status,bytes_out,ms){line:="{\"ip\":\""+client_ip(req)+"\",\"method\":\""+req.method+"\",\"path\":\""+req.path+"\",\"status\":\""+status+"\",\"bytes\":"+str(bytes_out)+",\"ms\":"+str(ms)+"}\n" w:=write(2,line)}
+
+func machweb_respond(conn,req,res,keep,started)(kept){kept=0 if res.is_hijack==1{res.stream(conn)close(conn)return}why:=response_refusal(res)if why!=""{log_refusal(why)write(conn,refusal_response())close(conn)if machweb_access_log==1{access_log(req,"500 Internal Server Error",21,now_ms()-started)}return}own:=0 for _,e:=range res.extra{le:=to_lower(e)if has_prefix(le,"connection:"){own=1  keep=0}if has_prefix(le,"content-length:")||has_prefix(le,"transfer-encoding:"){keep=0}}conn_line:="" if keep==0&&own==0{conn_line="Connection: close\r\n"}pre,pstatus:=etag_precondition(req,res)if pre!=""{tail:="Connection: close\r\n\r\n" if keep==1&&has_suffix(pre,tail){pre=substr(pre,0,len(pre)-len(tail))+"\r\n"}if write(conn,pre)!=len(pre){keep=0}if keep==0{close(conn)}kept=keep if machweb_access_log==1{access_log(req,pstatus,0,now_ms()-started)}return}if res.is_stream==1{shead:="HTTP/1.1 "+res.status+"\r\nContent-Type: "+res.ctype+"\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n"+cookie_lines(res)+"Connection: close\r\n\r\n" write(conn,shead)if machweb_access_log==1{access_log(req,res.status+" (stream)",0,now_ms()-started)}res.stream(conn)close(conn)return}nbytes:=len(res.body)if res.is_bin==1{nbytes=len(res.bin)}head:="HTTP/1.1 "+res.status+"\r\nContent-Type: "+res.ctype+"\r\nContent-Length: "+str(nbytes)+"\r\n"+cookie_lines(res)+conn_line+"\r\n" nobody:=0 if req.method=="HEAD"||has_prefix(res.status,"204")||has_prefix(res.status,"304"){nobody=1  nbytes=0}sent:=0 want:=0 if res.is_bin==1&&nobody==0{out:=bytes_concat(bytes(head),res.bin)want=len(out)sent=write_bytes(conn,out)}else{text:=head if nobody==0{text=head+res.body}want=len(text)sent=write(conn,text)}if sent!=want{keep=0}if keep==0{close(conn)}kept=keep if machweb_access_log==1{access_log(req,res.status,nbytes,now_ms()-started)}}
+
+func machweb_too_large(conn,req,started){body:="request body exceeds the limit" out:="HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: "+str(len(body))+"\r\nConnection: close\r\n\r\n"+body write(conn,out)close(conn)if machweb_access_log==1{access_log(req,"413 Payload Too Large",len(body),now_ms()-started)}}
+
+func machweb_handle(conn,handler){started:=now_ms()if machweb_read_timeout>0{t:=socket_timeout(conn,machweb_read_timeout)}raw:=read_request_bytes(conn)req:=parse_request_bytes(raw)req.remote=peer_addr(conn)if machweb_max_body>0&&parse_int(header(req,"content-length"))>machweb_max_body{machweb_too_large(conn,req,started)return}res:=handler(req)k:=machweb_respond(conn,req,res,0,started)}
+
+func machweb_framing(head)(clen,reuse){clen=0 reuse=1 seen:=0 lines:=split(head,"\r\n")if!has_suffix(lines[0]," HTTP/1.1"){reuse=0}for i,line:=range lines{if contains(line,"\n")||contains(line,"\r"){reuse=0}if i==0{continue}ci:=index(line,":")if ci<=0{reuse=0  continue}name:=to_lower(substr(line,0,ci))val:=trim(substr(line,ci+1,len(line)))if name!=trim(name){reuse=0  name=trim(name)}if name=="transfer-encoding"{reuse=0}if name=="connection"&&contains(to_lower(val),"close"){reuse=0}if name=="content-length"{if seen==1||val==""||len(val)>15{reuse=0}j:=0 while j<len(val){if!contains("0123456789",charat(val,j)){reuse=0}j=j+1}seen=1 clen=parse_int(val)if clen<0{clen=0  reuse=0}}}}
+
+func machweb_next(conn,handler,buf,served)(keep,rest){keep=0 rest=bytes("")raw:=buf limit:=machweb_read_timeout if served>0&&limit==0{limit=machweb_keep_alive_ms}if served>0&&len(raw)==0{t:=socket_timeout(conn,machweb_keep_alive_ms)}if served==0&&machweb_read_timeout>0{t:=socket_timeout(conn,machweb_read_timeout)}sep:=bytes_index(raw,bytes("\r\n\r\n"),0)reads:=0 while sep<0{chunk:=read_bytes(conn)if len(chunk)==0||reads>=256||len(raw)>65536{close(conn)return}if served>0&&reads==0{t:=socket_timeout(conn,limit)}reads=reads+1 raw=bytes_concat(raw,chunk)sep=bytes_index(raw,bytes("\r\n\r\n"),0)}started:=now_ms()clen,reuse:=machweb_framing(bytes_str(bytes_sub(raw,0,sep)))if machweb_max_body>0&&clen>machweb_max_body{req:=parse_request_bytes(raw)req.remote=peer_addr(conn)machweb_too_large(conn,req,started)return}end:=sep+4+clen raw=machweb_read_until(conn,raw,end)if len(raw)<end{reuse=0}if reuse==1&&len(raw)>end{rest=bytes_sub(raw,end,len(raw))raw=bytes_sub(raw,0,end)}if served>0{t:=socket_timeout(conn,machweb_read_timeout)}req:=parse_request_bytes(raw)req.remote=peer_addr(conn)res:=handler(req)if served+1>=machweb_keep_alive_max||machweb_keep_alive_ms<=0{reuse=0}keep=machweb_respond(conn,req,res,reuse,started)}
+
+func machweb_conn(conn,handler){buf:=bytes("")served:=0 keep:=1 while keep==1{arena{k,rest:=machweb_next(conn,handler,buf,served)keep=k buf=escape(rest)}served=served+1}}
+
+func serve_on(host,port,handler){server:=listen_on(host,port)if server<0{write(2,"{\"error\":\"cannot bind "+host+":"+str(port)+"\"}\n")exit(1)}println("machweb on http://"+host+":"+str(port))flush()for{conn:=accept(server)go machweb_conn(conn,handler)}}
+
+func serve_on_quiet(host,port,handler){server:=listen_on(host,port)if server<0{write(2,"{\"error\":\"cannot bind "+host+":"+str(port)+"\"}\n")exit(1)}for{conn:=accept(server)go machweb_conn(conn,handler)}}
+
+func serve(port,handler){server:=listen(port)if server<0{println("machweb: cannot listen on port "+str(port)+" (already in use?)")return}println("machweb on http://localhost:"+str(port))flush()for{conn:=accept(server)go machweb_conn(conn,handler)}}
+
+func read_request_bytes_tls(tls)(raw){raw=tls_read_bytes(tls)sep:=bytes_index(raw,bytes("\r\n\r\n"),0)if sep>=0{clen:=content_length(bytes_str(bytes_sub(raw,0,sep)))if machweb_max_body==0||clen<=machweb_max_body{body_start:=sep+4 for len(raw)-body_start<clen{chunk:=tls_read_bytes(tls)if len(chunk)==0{break}raw=bytes_concat(raw,chunk)}}}}
+
+func machweb_handle_tls(fd,tls,handler){started:=now_ms()if machweb_read_timeout>0{t:=socket_timeout(fd,machweb_read_timeout)}raw:=read_request_bytes_tls(tls)req:=parse_request_bytes(raw)req.remote=peer_addr(fd)if machweb_max_body>0&&parse_int(header(req,"content-length"))>machweb_max_body{machweb_too_large(tls,req,started)return}res:=handler(req)k:=machweb_respond(tls,req,res,0,started)}
+
+func machweb_accept_tls(ctx,fd,handler){tls:=tls_accept(ctx,fd)if tls==0{close(fd)return}machweb_conn(tls,handler)}
+
+func serve_tls(port,certfile,keyfile,handler){ctx:=tls_server_ctx(certfile,keyfile)if ctx==0{println("serve_tls: failed to load "+certfile+" / "+keyfile)return}server:=listen(port)if server<0{println("machweb: cannot listen on port "+str(port)+" (already in use?)")return}println("machweb on https://localhost:"+str(port))flush()for{fd:=accept(server)go machweb_accept_tls(ctx,fd,handler)}}
+
+func new_router()(r){r=make(map[string]func)}
+
+func route(router,method,path,handler){router[method+" "+path]=handler}
+
+func dispatch(router,req)(res){key:=req.method+" "+req.path if has(router,key){h:=router[key]res=h(req)}else{res=not_found()}}
+
+func serve_router(port,router){serve(port,func(req){return dispatch(router,req)})}
+
+func handle(req)(r){if req.method=="GET"&&req.path=="/"{return ok_text("")}if req.method=="POST"&&req.path=="/user"{return ok_text("")}if req.method=="GET"&&len(req.path)>6&&substr(req.path,0,6)=="/user/"{return ok_text(substr(req.path,6,len(req.path)-6))}return not_found()}
+
+func main()(){serve(3000,handle)}
+
